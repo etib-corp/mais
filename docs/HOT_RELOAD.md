@@ -171,8 +171,12 @@ A reload executes **the module body, from the beginning, in a new namespace**:
   module's spec so `__name__`, `__package__`, `__loader__` and the package
   search locations survive, with the captured source path written back to
   `__file__`;
-- before the body runs, the runtime calls `importlib.invalidate_caches()` so
-  imports performed by the new body see the current filesystem.
+- before the body runs, the runtime drops the cached directory listings of the
+  path entry finders (and bumps the namespace-package epoch), so imports
+  performed by the new body see the current filesystem. It does not call
+  `importlib.invalidate_caches()`: on Python 3.12 that imports
+  `importlib.metadata`, and the `datetime` module it pulls in cannot survive an
+  interpreter restart on that version.
 
 Re-executed: every top-level statement, `import`, decorator, class and function
 definition, and assignment.

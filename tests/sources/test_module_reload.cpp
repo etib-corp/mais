@@ -142,9 +142,29 @@ namespace
 		py::module_::import("gc").attr("collect")();
 	}
 
+	/// Drops the cached directory listings so a rewritten script is seen.
+	///
+	/// Only the path entry finders are invalidated. On Python 3.12
+	/// `importlib.invalidate_caches()` also imports `importlib.metadata`, which
+	/// pulls in `datetime`, and `_datetime` cannot survive an interpreter
+	/// restart on that version.
 	void invalidateImportCaches()
 	{
-		py::module_::import("importlib").attr("invalidate_caches")();
+		py::dict cache = py::module_::import("sys").attr("path_importer_cache");
+		py::list finders =
+			py::reinterpret_steal<py::list>(PyDict_Values(cache.ptr()));
+
+		for (py::handle finder: finders) {
+			if (!finder || finder.is_none()) {
+				continue;
+			}
+			py::object invalidate =
+				py::getattr(finder, "invalidate_caches", py::none());
+
+			if (!invalidate.is_none()) {
+				invalidate();
+			}
+		}
 	}
 
 	/// True when `path` ends with `suffix`.
@@ -1198,4 +1218,45 @@ def hook():
 	retired.clear();
 
 	ASSERT_TRUE(runtime.shutdown().isOk());
+}
+
+/// A reload leaves the process able to start a fresh interpreter.
+///
+/// Invalidating the import caches must not pull a single-phase extension
+/// module into the interpreter: on Python 3.12 the static state such a module
+/// keeps cannot survive shutdown(), and the next initialize() aborts.
+TEST(ModuleReloadTest, LeavesTheInterpreterRestartable)
+{
+	TempScriptDirectory directory;
+
+	directory.write("reload_restart.py", R"PY(
+value = 1
+)PY");
+
+	{
+		mais::ScriptRuntime runtime;
+
+		ASSERT_TRUE(runtime.addSearchPath(directory.path().string()).isOk());
+		ASSERT_TRUE(runtime.initialize().isOk());
+		ASSERT_TRUE(runtime.loadModule("reload_restart").isOk());
+
+		mais::ReloadReport report = runtime.reloadModule("reload_restart");
+
+		ASSERT_TRUE(report.isOk()) << report.error.toString();
+		ASSERT_TRUE(runtime.shutdown().isOk());
+	}
+
+	// The next runtime runs in a fresh interpreter. Reloading there re-enters
+	// the import machinery, which is where extension state a previous
+	// interpreter should not have left behind corrupts the heap on 3.12.
+	mais::ScriptRuntime restarted;
+
+	ASSERT_TRUE(restarted.addSearchPath(directory.path().string()).isOk());
+	ASSERT_TRUE(restarted.initialize().isOk());
+	ASSERT_TRUE(restarted.loadModule("reload_restart").isOk());
+
+	mais::ReloadReport second = restarted.reloadModule("reload_restart");
+
+	ASSERT_TRUE(second.isOk()) << second.error.toString();
+	EXPECT_TRUE(restarted.shutdown().isOk());
 }

@@ -454,9 +454,6 @@ namespace mais
 		/// Cached `builtins`, used by reloadModule() to compile source text.
 		py::object builtinsModule;
 
-		/// Cached `importlib`, used for invalidate_caches().
-		py::object importlibModule;
-
 		/// Cached `importlib.util`, used to rebuild a module from its spec.
 		py::object importlibUtilModule;
 
@@ -666,6 +663,53 @@ namespace mais
 			}
 		}
 
+		/// \brief Drops the cached directory listings so the next import sees
+		/// the filesystem as it is now.
+		///
+		/// Requires a live interpreter. `importlib.invalidate_caches()` is
+		/// deliberately not used: on Python 3.12 it also imports
+		/// `importlib.metadata`, which pulls in `email` and `datetime`.
+		/// `_datetime` is a single-phase extension module whose static types
+		/// keep Python objects across a restart on that version, so that import
+		/// alone makes the next initialize() corrupt the heap. Invalidating the
+		/// path entry finders is all a reload needs, and it imports nothing.
+		void invalidateImportCaches()
+		{
+			py::module_ sys			   = py::module_::import("sys");
+			py::dict pathImporterCache = sys.attr("path_importer_cache");
+			// A finder may add or drop cache entries as it clears its own, so
+			// the values are snapshotted first, exactly as CPython does.
+			py::list finders = py::reinterpret_steal<py::list>(
+				PyDict_Values(pathImporterCache.ptr()));
+
+			for (py::handle finder: finders) {
+				if (!finder || finder.is_none()) {
+					continue;
+				}
+				py::object invalidate =
+					py::getattr(finder, "invalidate_caches", py::none());
+
+				if (!invalidate.is_none()) {
+					invalidate();
+				}
+			}
+
+			// Namespace packages cache their portions separately; the epoch
+			// bump is what importlib.invalidate_caches() does for them. The
+			// bootstrap module is read from sys.modules so nothing is imported
+			// here, and a version without the attribute simply skips the bump.
+			py::object bootstrap = sys.attr("modules").attr("get")(
+				py::str("importlib._bootstrap_external"), py::none());
+			py::object namespacePath =
+				py::getattr(bootstrap, "_NamespacePath", py::none());
+			py::object epoch = py::getattr(namespacePath, "_epoch", py::none());
+
+			if (!epoch.is_none()) {
+				py::setattr(namespacePath, "_epoch",
+							py::int_(epoch.cast<long long>() + 1));
+			}
+		}
+
 		/// Creates one embedded module and runs the host's binding callback.
 		Error applyBinding(const ModuleBinding &binding)
 		{
@@ -732,7 +776,6 @@ namespace mais
 			modules.clear();
 			tracebackModule		= py::object();
 			builtinsModule		= py::object();
-			importlibModule		= py::object();
 			importlibUtilModule = py::object();
 			try {
 				interpreter.reset();
@@ -1154,7 +1197,6 @@ namespace mais
 			// to import anything while handling an exception.
 			_impl->tracebackModule	   = py::module_::import("traceback");
 			_impl->builtinsModule	   = py::module_::import("builtins");
-			_impl->importlibModule	   = py::module_::import("importlib");
 			_impl->importlibUtilModule = py::module_::import("importlib.util");
 		} catch (const std::exception &error) {
 			_impl->stop();
@@ -1567,7 +1609,7 @@ namespace mais
 
 			// An import performed by the new body must see the current
 			// filesystem rather than a cache from the previous generation.
-			_impl->importlibModule.attr("invalidate_caches")();
+			_impl->invalidateImportCaches();
 
 			sysModules = py::module_::import("sys").attr("modules");
 
