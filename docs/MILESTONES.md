@@ -142,8 +142,8 @@ reference accumulation and without dropping frames beyond a documented budget.
 The design is [HOT_RELOAD.md](HOT_RELOAD.md). It fixes the semantics before any
 implementation: whole-module generation replacement, a transactional commit,
 opt-in textual state migration, an explicit change poll, and the API additions
-that need maintainer approval first. MAIS-3.1 and MAIS-3.2 are done; MAIS-3.3
-and MAIS-3.4 start only after approval.
+that need maintainer approval first. MAIS-3.1, MAIS-3.2 and MAIS-3.3 are done;
+MAIS-3.4 starts only after approval.
 
 **Exit criteria.**
 
@@ -153,7 +153,7 @@ and MAIS-3.4 start only after approval.
       previous generation current and callable, and the report names the phase.
 - [x] The previous generation is retired at commit: repeated reloads do not
       accumulate, and no native wrapper or module object dangles.
-- [ ] Script changes are detected by an explicit poll and applied only at a
+- [x] Script changes are detected by an explicit poll and applied only at a
       host-chosen safe point, with the duration reported and measured against
       the host's frame budget.
 - [ ] State migration is explicit, opt-in, and schema-checked; a refused
@@ -165,7 +165,7 @@ and MAIS-3.4 start only after approval.
 | --- | --- | --- | --- |
 | MAIS-3.1 | Design hot reload and state migration | MAIS-3.1 | Done |
 | MAIS-3.2 | Add explicit, transactional module reload and unload | MAIS-3.2 (absorbs MAIS-1.6 and the former reference-invalidation item) | Done |
-| MAIS-3.3 | Poll for script changes and apply them at a safe point | MAIS-3.3 | Blocked on API approval |
+| MAIS-3.3 | Poll for script changes and apply them at a safe point | MAIS-3.3 | Done |
 | MAIS-3.4 | Add an opt-in state migration contract | MAIS-3.4 | Blocked on API approval |
 
 ## M4 - Survive long XR sessions

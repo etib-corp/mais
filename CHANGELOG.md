@@ -56,6 +56,21 @@ as part of this scripting library. 1.0.0 is the first release of this runtime.
   accumulate module objects.
   Host bindings are refused with `InvalidArgument`, and the owning thread is the
   only thread allowed to reload or unload.
+- `mais::ScriptRuntime::pollModuleChanges()`: edge-triggered detection of
+  edited, loaded, source-backed modules, so a host can decide when to call
+  `reloadModule()` instead of restarting the session. Each module is reported
+  once per observed change and its recorded signature advances as it is
+  reported, so a deferred or failed apply is not retried on every poll; a
+  reload attempt refreshes the signature too, while a later edit is still
+  reported. The signature is `(captured absolute path, file size, last-write
+  time)` and a missing or unreadable file is a change; an edit that preserves
+  both the size and the timestamp within the filesystem's granularity is the
+  documented blind spot. Only modules loaded through `loadModule()` are
+  watched — the search paths are not scanned — nothing is reloaded
+  automatically, and the changed names come back sorted. A poll reads only
+  file metadata and never the file content, touches no Python, is refused with
+  `WrongThread` from a thread other than the owner, and returns
+  `NotInitialized` while stopped.
 - `mais::ReloadOptions`: opt-in state migration for `reloadModule()`, carrying
   an opaque text payload between a host-named export hook on the previous
   generation and an import hook on the new one. Both names or neither; the
