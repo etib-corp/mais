@@ -35,8 +35,10 @@
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
+#include <iostream>
 #include <string>
 #include <system_error>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -174,6 +176,32 @@ namespace
 			&& path.compare(path.size() - suffix.size(), suffix.size(), suffix)
 			== 0;
 	}
+
+	/// A script that exposes `read()` returning `value`.
+	std::string sourceWithValue(const std::string &literal)
+	{
+		return "value = " + literal + "\n\n\ndef read():\n    return value\n";
+	}
+
+	/// One poll's changed names; a failed poll fails the calling test.
+	std::vector<std::string> polledChanges(mais::ScriptRuntime &runtime)
+	{
+		mais::Result<std::vector<std::string>> changes =
+			runtime.pollModuleChanges();
+
+		EXPECT_TRUE(changes.isOk()) << changes.error().toString();
+		return changes.isOk() ? changes.value() : std::vector<std::string> {};
+	}
+
+	/// Millisecond count of a measured duration, for the printed measurements.
+	double milliseconds(std::chrono::nanoseconds duration)
+	{
+		return std::chrono::duration<double, std::milli>(duration).count();
+	}
+
+	/// Ceiling for the timing cases. It catches a pathological regression only;
+	/// it does not certify real-time behaviour on CI.
+	constexpr std::chrono::seconds generousCeiling { 5 };
 }	 // namespace
 
 /// A reload re-executes the module body: the new constant and function body
@@ -1259,4 +1287,336 @@ value = 1
 
 	ASSERT_TRUE(second.isOk()) << second.error.toString();
 	EXPECT_TRUE(restarted.shutdown().isOk());
+}
+
+/// A stopped runtime has no loaded modules and cannot poll.
+TEST(ModuleChangePollTest, StoppedRuntimeCannotPoll)
+{
+	mais::ScriptRuntime runtime;
+
+	mais::Result<std::vector<std::string>> changes =
+		runtime.pollModuleChanges();
+
+	ASSERT_FALSE(changes.isOk());
+	EXPECT_EQ(changes.error().code(), mais::ErrorCode::NotInitialized);
+}
+
+/// An edit is reported by exactly one poll; the following poll is empty.
+TEST(ModuleChangePollTest, DetectsAChangeOnce)
+{
+	TempScriptDirectory directory;
+	mais::ScriptRuntime runtime;
+
+	directory.write("poll_target.py", sourceWithValue("1"));
+
+	ASSERT_TRUE(runtime.addSearchPath(directory.path().string()).isOk());
+	ASSERT_TRUE(runtime.initialize().isOk());
+	ASSERT_TRUE(runtime.loadModule("poll_target").isOk());
+
+	// Nothing changed since the load, so the first poll reports nothing.
+	EXPECT_TRUE(polledChanges(runtime).empty());
+
+	directory.write("poll_target.py", sourceWithValue("200"));
+
+	EXPECT_EQ(polledChanges(runtime),
+			  (std::vector<std::string> { "poll_target" }));
+
+	// Edge-triggered: reporting the change advanced the signature.
+	EXPECT_TRUE(polledChanges(runtime).empty());
+
+	ASSERT_TRUE(runtime.shutdown().isOk());
+}
+
+/// A broken edit is reported once; the failed reload is not retried on every
+/// poll, and a later good edit is reported again.
+TEST(ModuleChangePollTest, DoesNotRetryAFailedReload)
+{
+	TempScriptDirectory directory;
+	mais::ScriptRuntime runtime;
+
+	directory.write("poll_broken.py", sourceWithValue("1"));
+
+	ASSERT_TRUE(runtime.addSearchPath(directory.path().string()).isOk());
+	ASSERT_TRUE(runtime.initialize().isOk());
+	ASSERT_TRUE(runtime.loadModule("poll_broken").isOk());
+
+	directory.write("poll_broken.py", "value = (\n");
+
+	EXPECT_EQ(polledChanges(runtime),
+			  (std::vector<std::string> { "poll_broken" }));
+
+	mais::ReloadReport failed = runtime.reloadModule("poll_broken");
+
+	EXPECT_FALSE(failed.isOk());
+	EXPECT_EQ(failed.phase, mais::ReloadPhase::Compile);
+	EXPECT_EQ(failed.error.exceptionType(), "SyntaxError");
+	EXPECT_EQ(runtime.moduleGeneration("poll_broken").value(), 1U);
+
+	// The attempt consumed the change: the same broken edit is not reported
+	// again on the next poll.
+	EXPECT_TRUE(polledChanges(runtime).empty());
+
+	// A further edit changes the signature and is reported once.
+	directory.write("poll_broken.py", sourceWithValue("300"));
+
+	EXPECT_EQ(polledChanges(runtime),
+			  (std::vector<std::string> { "poll_broken" }));
+
+	mais::ReloadReport recovered = runtime.reloadModule("poll_broken");
+
+	ASSERT_TRUE(recovered.isOk()) << recovered.error.toString();
+	EXPECT_EQ(recovered.generation, 2U);
+	EXPECT_TRUE(polledChanges(runtime).empty());
+
+	mais::Result<std::int64_t> read =
+		runtime.call<std::int64_t>("poll_broken", "read");
+	ASSERT_TRUE(read.isOk());
+	EXPECT_EQ(read.value(), 300);
+
+	ASSERT_TRUE(runtime.shutdown().isOk());
+}
+
+/// A manual reload consumes the change, so the next poll does not report it
+/// twice; an edit made after the reload is still reported.
+TEST(ModuleChangePollTest, ManualReloadDoesNotDuplicateAReport)
+{
+	TempScriptDirectory directory;
+	mais::ScriptRuntime runtime;
+
+	directory.write("poll_manual.py", sourceWithValue("1"));
+
+	ASSERT_TRUE(runtime.addSearchPath(directory.path().string()).isOk());
+	ASSERT_TRUE(runtime.initialize().isOk());
+	ASSERT_TRUE(runtime.loadModule("poll_manual").isOk());
+
+	directory.write("poll_manual.py", sourceWithValue("20"));
+
+	mais::ReloadReport report = runtime.reloadModule("poll_manual");
+
+	ASSERT_TRUE(report.isOk()) << report.error.toString();
+	EXPECT_EQ(report.generation, 2U);
+	EXPECT_TRUE(polledChanges(runtime).empty());
+
+	directory.write("poll_manual.py", sourceWithValue("300"));
+
+	EXPECT_EQ(polledChanges(runtime),
+			  (std::vector<std::string> { "poll_manual" }));
+
+	ASSERT_TRUE(runtime.shutdown().isOk());
+}
+
+/// Several saves between two polls collapse into one entry and one reload.
+TEST(ModuleChangePollTest, CoalescesABurstBetweenPolls)
+{
+	TempScriptDirectory directory;
+	mais::ScriptRuntime runtime;
+
+	directory.write("poll_burst.py", sourceWithValue("1"));
+
+	ASSERT_TRUE(runtime.addSearchPath(directory.path().string()).isOk());
+	ASSERT_TRUE(runtime.initialize().isOk());
+	ASSERT_TRUE(runtime.loadModule("poll_burst").isOk());
+
+	directory.write("poll_burst.py", sourceWithValue("10"));
+	directory.write("poll_burst.py", sourceWithValue("200"));
+	directory.write("poll_burst.py", sourceWithValue("3000"));
+
+	std::vector<std::string> changes = polledChanges(runtime);
+
+	ASSERT_EQ(changes.size(), 1U);
+	EXPECT_EQ(changes.front(), "poll_burst");
+	EXPECT_TRUE(polledChanges(runtime).empty());
+
+	mais::ReloadReport report = runtime.reloadModule("poll_burst");
+
+	ASSERT_TRUE(report.isOk()) << report.error.toString();
+	EXPECT_EQ(report.generation, 2U);
+
+	mais::Result<std::int64_t> read =
+		runtime.call<std::int64_t>("poll_burst", "read");
+	ASSERT_TRUE(read.isOk());
+	EXPECT_EQ(read.value(), 3000);
+
+	ASSERT_TRUE(runtime.shutdown().isOk());
+}
+
+/// Deleting the source is reported once; the reload then fails and the
+/// previous generation stays current and callable.
+TEST(ModuleChangePollTest, ReportsAMissingSourceOnce)
+{
+	TempScriptDirectory directory;
+	mais::ScriptRuntime runtime;
+
+	directory.write("poll_missing.py", sourceWithValue("1"));
+
+	ASSERT_TRUE(runtime.addSearchPath(directory.path().string()).isOk());
+	ASSERT_TRUE(runtime.initialize().isOk());
+	ASSERT_TRUE(runtime.loadModule("poll_missing").isOk());
+
+	directory.remove("poll_missing.py");
+
+	EXPECT_EQ(polledChanges(runtime),
+			  (std::vector<std::string> { "poll_missing" }));
+	EXPECT_TRUE(polledChanges(runtime).empty());
+
+	mais::ReloadReport report = runtime.reloadModule("poll_missing");
+
+	EXPECT_FALSE(report.isOk());
+	EXPECT_EQ(report.phase, mais::ReloadPhase::Compile);
+	EXPECT_EQ(report.error.code(), mais::ErrorCode::ModuleNotFound);
+	EXPECT_EQ(report.generation, 1U);
+	EXPECT_EQ(runtime.moduleGeneration("poll_missing").value(), 1U);
+
+	mais::Result<std::int64_t> read =
+		runtime.call<std::int64_t>("poll_missing", "read");
+	ASSERT_TRUE(read.isOk());
+	EXPECT_EQ(read.value(), 1);
+
+	// The failed attempt consumed the deletion; it is not reported again.
+	EXPECT_TRUE(polledChanges(runtime).empty());
+
+	ASSERT_TRUE(runtime.shutdown().isOk());
+}
+
+/// Without a poll nothing is detected, and the runtime never reloads on its
+/// own: no watcher thread exists.
+TEST(ModuleChangePollTest, OnlyPollsDetectChanges)
+{
+	TempScriptDirectory directory;
+	mais::ScriptRuntime runtime;
+
+	directory.write("poll_optin.py", sourceWithValue("1"));
+
+	ASSERT_TRUE(runtime.addSearchPath(directory.path().string()).isOk());
+	ASSERT_TRUE(runtime.initialize().isOk());
+	ASSERT_TRUE(runtime.loadModule("poll_optin").isOk());
+
+	directory.write("poll_optin.py", sourceWithValue("200"));
+
+	// Give a hypothetical watcher time to act; there is none.
+	std::this_thread::sleep_for(std::chrono::milliseconds(20));
+
+	EXPECT_EQ(runtime.moduleGeneration("poll_optin").value(), 1U);
+
+	mais::Result<std::int64_t> read =
+		runtime.call<std::int64_t>("poll_optin", "read");
+	ASSERT_TRUE(read.isOk());
+	EXPECT_EQ(read.value(), 1);
+
+	ASSERT_TRUE(runtime.shutdown().isOk());
+}
+
+/// The poll only lists: until the host applies the reload, hooks still run the
+/// old generation.
+TEST(ModuleChangePollTest, PollOnlyListsUntilTheHostApplies)
+{
+	TempScriptDirectory directory;
+	mais::ScriptRuntime runtime;
+
+	directory.write("poll_deferred.py", sourceWithValue("1"));
+
+	ASSERT_TRUE(runtime.addSearchPath(directory.path().string()).isOk());
+	ASSERT_TRUE(runtime.initialize().isOk());
+	ASSERT_TRUE(runtime.loadModule("poll_deferred").isOk());
+
+	directory.write("poll_deferred.py", sourceWithValue("200"));
+
+	EXPECT_EQ(polledChanges(runtime),
+			  (std::vector<std::string> { "poll_deferred" }));
+
+	// The host has not applied anything yet.
+	mais::Result<std::int64_t> before =
+		runtime.call<std::int64_t>("poll_deferred", "read");
+	ASSERT_TRUE(before.isOk());
+	EXPECT_EQ(before.value(), 1);
+	EXPECT_EQ(runtime.moduleGeneration("poll_deferred").value(), 1U);
+
+	mais::ReloadReport report = runtime.reloadModule("poll_deferred");
+
+	ASSERT_TRUE(report.isOk()) << report.error.toString();
+
+	mais::Result<std::int64_t> after =
+		runtime.call<std::int64_t>("poll_deferred", "read");
+	ASSERT_TRUE(after.isOk());
+	EXPECT_EQ(after.value(), 200);
+	EXPECT_EQ(runtime.moduleGeneration("poll_deferred").value(), 2U);
+
+	ASSERT_TRUE(runtime.shutdown().isOk());
+}
+
+/// A module of representative size reloads under a generous ceiling, and the
+/// measured phases are printed. The assertion catches a pathological
+/// regression, not a missed frame budget.
+TEST(ModuleChangePollTest, ReportsTheApplyCost)
+{
+	TempScriptDirectory directory;
+	mais::ScriptRuntime runtime;
+
+	std::string source = "value = 0\n\n\ndef read():\n    return value\n\n";
+
+	for (int index = 0; index < 300; ++index) {
+		source += "def function_" + std::to_string(index) + "(argument):\n";
+		source += "    return argument + " + std::to_string(index) + "\n\n";
+	}
+
+	directory.write("poll_cost.py", source);
+
+	ASSERT_TRUE(runtime.addSearchPath(directory.path().string()).isOk());
+	ASSERT_TRUE(runtime.initialize().isOk());
+	ASSERT_TRUE(runtime.loadModule("poll_cost").isOk());
+
+	directory.write("poll_cost.py", "value = 1\n" + source);
+
+	ASSERT_EQ(polledChanges(runtime),
+			  (std::vector<std::string> { "poll_cost" }));
+
+	mais::ReloadReport report = runtime.reloadModule("poll_cost");
+
+	ASSERT_TRUE(report.isOk()) << report.error.toString();
+
+	std::cout << "[ module reload ] compile="
+			  << milliseconds(report.compileDuration)
+			  << " ms execute=" << milliseconds(report.executeDuration)
+			  << " ms total=" << milliseconds(report.duration) << " ms\n";
+
+	EXPECT_LT(report.duration, generousCeiling);
+
+	ASSERT_TRUE(runtime.shutdown().isOk());
+}
+
+/// Polling many watched modules costs one stat each and stays under a generous
+/// ceiling; the measurement is printed.
+TEST(ModuleChangePollTest, PollsManyModulesWithinAGenerousCeiling)
+{
+	TempScriptDirectory directory;
+	mais::ScriptRuntime runtime;
+	std::vector<std::string> modules;
+
+	ASSERT_TRUE(runtime.addSearchPath(directory.path().string()).isOk());
+	ASSERT_TRUE(runtime.initialize().isOk());
+
+	for (int index = 0; index < 20; ++index) {
+		const std::string name = "poll_many_" + std::to_string(index);
+
+		directory.write(name + ".py", sourceWithValue("1"));
+		ASSERT_TRUE(runtime.loadModule(name).isOk());
+		modules.push_back(name);
+	}
+
+	const auto started = std::chrono::steady_clock::now();
+	mais::Result<std::vector<std::string>> changes =
+		runtime.pollModuleChanges();
+	const std::chrono::nanoseconds duration =
+		std::chrono::duration_cast<std::chrono::nanoseconds>(
+			std::chrono::steady_clock::now() - started);
+
+	ASSERT_TRUE(changes.isOk()) << changes.error().toString();
+	EXPECT_TRUE(changes.value().empty());
+
+	std::cout << "[ module poll ] modules=" << modules.size()
+			  << " total=" << milliseconds(duration) << " ms\n";
+
+	EXPECT_LT(duration, generousCeiling);
+
+	ASSERT_TRUE(runtime.shutdown().isOk());
 }
