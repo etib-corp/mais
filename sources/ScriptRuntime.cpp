@@ -415,6 +415,45 @@ namespace mais
 			signature.append(failure.message());
 			return signature;
 		}
+
+		/// \brief File state used to detect a change to a module's source.
+		///
+		/// The captured absolute path is not repeated here: it is fixed at load
+		/// and stored with the module. `present` is false when the file is
+		/// missing or cannot be inspected, and that is itself a change.
+		struct SourceSignature {
+			std::uintmax_t size = 0;
+			std::filesystem::file_time_type lastWrite {};
+			bool present = false;
+
+			friend bool operator==(const SourceSignature &,
+								   const SourceSignature &) = default;
+		};
+
+		/// Captures the detection signature of `path`; see pollModuleChanges().
+		[[nodiscard]] SourceSignature
+			captureSourceSignature(const std::string &path)
+		{
+			SourceSignature signature;
+			std::error_code error;
+
+			if (!std::filesystem::is_regular_file(path, error)) {
+				return signature;
+			}
+
+			signature.size = std::filesystem::file_size(path, error);
+			if (error) {
+				return SourceSignature {};
+			}
+
+			signature.lastWrite = std::filesystem::last_write_time(path, error);
+			if (error) {
+				return SourceSignature {};
+			}
+
+			signature.present = true;
+			return signature;
+		}
 	}	 // namespace
 
 	struct ScriptRuntime::Impl {
@@ -442,6 +481,10 @@ namespace mais
 			std::string sourcePath;
 			std::uint64_t generation = 0;
 			bool binding			 = false;
+
+			/// File state at load, last poll or last reload attempt; compared
+			/// by pollModuleChanges() to detect a source change.
+			SourceSignature signature;
 		};
 
 		/// Every module the runtime imported or created, by module name.
@@ -1315,6 +1358,7 @@ namespace mais
 			// versioned.
 			if (!loaded.sourcePath.empty()) {
 				loaded.generation = 1;
+				loaded.signature  = captureSourceSignature(loaded.sourcePath);
 				if (!setModuleGeneration(loaded.module, loaded.generation)) {
 					return Error(
 						ErrorCode::InterpreterFailure,
@@ -1428,6 +1472,12 @@ namespace mais
 								  + "' needs both exportFunction and "
 									"importFunction, or neither"));
 		}
+
+		// An attempt consumes the pending change even when it fails, so a
+		// broken edit is reported once rather than on every poll. Capturing
+		// the signature before the read means an edit made during the attempt
+		// is still reported afterwards.
+		loaded->signature = captureSourceSignature(loaded->sourcePath);
 
 		py::gil_scoped_acquire gil;
 		ReloadPhase phase = ReloadPhase::Validate;
@@ -1860,6 +1910,48 @@ namespace mais
 						  + "' has no source file and no generation"));
 		}
 		return Result<std::uint64_t>(module->second.generation);
+	}
+
+	Result<std::vector<std::string>> ScriptRuntime::pollModuleChanges()
+	{
+		if (!_impl->running) {
+			return Result<std::vector<std::string>>(
+				Error(ErrorCode::NotInitialized,
+					  "the scripting runtime is not running"));
+		}
+		// The poll touches no Python, but it advances the signatures, so a
+		// second thread could race the owning thread's poll or reload.
+		if (!_impl->ownsInterpreter()) {
+			return Result<std::vector<std::string>>(
+				threadAffinityError("pollModuleChanges()"));
+		}
+
+		std::vector<std::string> changed;
+
+		for (auto &entry: _impl->modules) {
+			Impl::LoadedModule &loaded = entry.second;
+
+			if (loaded.binding || loaded.sourcePath.empty()) {
+				continue;
+			}
+
+			const SourceSignature current =
+				captureSourceSignature(loaded.sourcePath);
+
+			if (current == loaded.signature) {
+				continue;
+			}
+
+			// The signature advances as the change is reported, so the next
+			// poll is empty until the file changes again.
+			loaded.signature = current;
+			changed.push_back(entry.first);
+		}
+
+		// The module table is unordered; report in a stable order so a host can
+		// apply several modules deterministically.
+		std::sort(changed.begin(), changed.end());
+		return Result<std::vector<std::string>>(std::move(changed));
 	}
 
 	Result<bool> ScriptRuntime::hasFunction(std::string_view moduleName,
