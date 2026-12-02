@@ -3,10 +3,10 @@
 **Status:** implemented in part (M3). MAIS-3.1 recorded the design. MAIS-3.2
 implements the transactional reload, unload and generation surface in
 `ScriptRuntime`, together with the export/restore transport the failure table
-describes; MAIS-3.4 owns the state-migration contract and its dedicated
-verification. Change detection (`pollModuleChanges()`, MAIS-3.3) is not
-implemented. The sections below remain the contract; where this document says
-"will", read it as the behaviour of the shipped API.
+describes. MAIS-3.3 adds the explicit change poll, `pollModuleChanges()`.
+MAIS-3.4 owns the state-migration contract and its dedicated verification. The
+sections below remain the contract; where this document says "will", read it as
+the behaviour of the shipped API.
 
 **Applies to:** `mais::ScriptRuntime`, and the frame contract a consumer
 follows in [HOST_INTEGRATION.md](HOST_INTEGRATION.md).
@@ -33,7 +33,7 @@ here and elaborated in the linked sections.
 | What is the runtime state after a syntax error, a missing hook, or an exception during execution? | The previous generation is current and callable. The new generation is discarded, and the runtime restores `sys.modules` to point at the old module. | [Failure modes](#failure-modes) |
 | What can the host observe, and what does a reload cost? | A `ReloadReport` carries the phase reached, the total duration, the compile, execute and state durations, the generation that is live when the call returns, and a recoverable `Error` with a traceback if the reload failed. | [Observability and cost](#observability-and-cost) |
 | What happens when a reload does not fit an XR frame? | The runtime reports the duration; it does not enforce a budget and does not spread a reload across frames. The host decides whether to block, skip, or break the frame. | [Frame budget](#frame-budget) |
-| Which API additions does this imply, and which are deliberately not made? | See [Proposed API](#proposed-api-for-approval) for the additions. The runtime does not watch files, does not reload on its own schedule, does not reload from a thread other than the one that called `initialize()`, and does not re-invoke hooks automatically. | [Proposed API for approval](#proposed-api-for-approval) |
+| Which API additions does this imply, and which are deliberately not made? | See [Public API](#public-api) for the additions. The runtime does not watch files, does not reload on its own schedule, does not reload from a thread other than the one that called `initialize()`, and does not re-invoke hooks automatically. | [Public API](#public-api) |
 
 The starting point for the design was commit `a7c79d0`: `loadModule()` called
 `py::module_::import()`, which returns the cached `sys.modules` entry on a second
@@ -188,7 +188,10 @@ Not re-executed: imported dependency modules, host bindings, the runtime's own
 already loaded, records its source path and initial signature, and records
 generation `1`. Calling it again on a loaded module returns the same module,
 does not re-execute code, and does not reset the generation; re-execution is
-`reloadModule()`.
+`reloadModule()`. Like a reload, it drops the cached directory listings of the
+path entry finders before importing, so a script the host wrote after the
+runtime last scanned a search path is found even when the filesystem does not
+report a changed directory timestamp.
 
 `__mais_generation__` is an integer the runtime owns on every script module. It
 is set after the module body succeeds: a first load sets `1`, each successful
@@ -582,18 +585,19 @@ policy, and it has three responses:
   overrun from `duration`, and reduce the chance of a repeat by keeping
   module-level work small and moving one-time setup into `on_start`.
 
-`pollModuleChanges()` costs one `stat` per source-backed loaded module and
-returns a de-duplicated list, so saving several files between two polls produces
-one entry per module. If several modules changed, apply at most one per safe
-point; the report is per module. The host can time the poll itself; it is a
-plain C++ call and needs no runtime instrumentation.
+`pollModuleChanges()` reads only filesystem metadata — size and last-write time,
+never content — for each source-backed loaded module, and returns a de-duplicated
+list, so saving several files between two polls produces one entry per module.
+If several modules changed, apply at most one per safe point; the report is per
+module. The host can time the poll itself; it is a plain C++ call and needs no
+runtime instrumentation.
 
-## Proposed API for approval
+## Public API
 
-> **Implementation note (MAIS-3.2).** `ReloadPhase`, `ReloadOptions`,
-> `ReloadReport`, `reloadModule()`, `unloadModule()` and `moduleGeneration()`
-> are implemented in `headers/mais/ScriptRuntime.hpp`. `pollModuleChanges()`
-> remains a proposal for MAIS-3.3 and is not declared yet.
+> **Implementation note.** `ReloadPhase`, `ReloadOptions`, `ReloadReport`,
+> `reloadModule()`, `unloadModule()` and `moduleGeneration()` shipped in
+> MAIS-3.2; `pollModuleChanges()` shipped in MAIS-3.3. All are declared in
+> `headers/mais/ScriptRuntime.hpp`.
 
 These additions are the only public surface the design requires. They keep
 pybind11 and Python objects out of `headers/mais/`, add no error code, and add no
@@ -673,7 +677,8 @@ Semantics that the signatures do not carry:
   itself. A further edit changes the signature and is reported again. A reload
   attempt refreshes the signature too, so a manual reload that was not preceded
   by a poll does not produce a duplicate report on the next poll; a change made
-  after the attempt is still seen.
+  after the attempt is still seen. The result is sorted byte-wise ascending, so
+  a host that applies several modules can do so deterministically.
 - The detection signature is `(captured absolute path, file size, last-write
   time)`. A missing or unreadable file is a change; the subsequent
   `reloadModule()` explains why it failed. A same-size edit within the
@@ -722,10 +727,11 @@ adds no dependency, no thread and no error code.
 
 - [x] Maintainer approval of `ReloadOptions`, `ReloadReport`, `ReloadPhase`,
       `reloadModule()`, `unloadModule()` and `moduleGeneration()`, which shipped
-      in MAIS-3.2. `pollModuleChanges()` is still a proposal for MAIS-3.3.
+      in MAIS-3.2.
 - [x] Approval of `__mais_generation__` as a reserved name in script modules.
-- [ ] Approval of the edge-triggered detection semantics (a host that defers an
-      apply keeps the name itself).
+- [x] Approval of `pollModuleChanges()` and the edge-triggered detection
+      semantics (a host that defers an apply keeps the name itself), which
+      shipped in MAIS-3.3.
 
 The shipped additions are recorded in `CHANGELOG.md`.
 

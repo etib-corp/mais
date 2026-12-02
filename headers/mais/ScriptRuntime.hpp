@@ -346,13 +346,14 @@ namespace mais
 	/// thread — initialize(), shutdown(), loadModule(), reloadModule(),
 	/// unloadModule(), addSearchPath() while the runtime is running,
 	/// hasFunction(), listFunctions(), and every call()/callOptional()
-	/// overload, including the typed and the policy-bearing ones. A call from
-	/// any other thread is refused with
-	/// ErrorCode::WrongThread instead of blocking on the GIL. The runtime is
-	/// not internally synchronized, so the accessors that only read C++ state
-	/// (isRunning(), searchPaths(), bindings(), isModuleLoaded()) are safe only
-	/// when the host itself guarantees that no state-changing call runs
-	/// concurrently.
+	/// overload, including the typed and the policy-bearing ones.
+	/// pollModuleChanges() touches no Python but advances the recorded change
+	/// signatures, so it is owning-thread-only too. A call from any other
+	/// thread is refused with ErrorCode::WrongThread instead of blocking on
+	/// the GIL. The runtime is not internally synchronized, so the accessors
+	/// that only read C++ state (isRunning(), searchPaths(), bindings(),
+	/// isModuleLoaded()) are safe only when the host itself guarantees that no
+	/// state-changing call runs concurrently.
 	///
 	/// That guarantee covers the mutators that run without the interpreter:
 	/// registerModule() and addSearchPath() before initialize() edit the same
@@ -526,6 +527,48 @@ namespace mais
 		/// not loaded.
 		[[nodiscard]] Result<std::uint64_t>
 			moduleGeneration(std::string_view moduleName) const;
+
+		/// \brief Reports loaded, source-backed modules whose source file
+		/// changed since the module was loaded, last polled, or last reloaded.
+		///
+		/// Only modules the runtime already loaded through loadModule() are
+		/// watched; the search paths are not scanned. A new file is picked up
+		/// by loadModule(), or by a reload whose new body imports it. Host
+		/// bindings and modules without a `.py` source are never reported.
+		///
+		/// Detection is explicit and edge-triggered
+		/// -----------------------------------------
+		/// There is no watcher thread and no automatic reload. A module is
+		/// reported once per observed change, and the recorded signature
+		/// advances as it is reported, so the following poll is empty. A host
+		/// that defers the apply keeps the name itself. A further edit changes
+		/// the signature and is reported again.
+		///
+		/// A reload attempt also refreshes the signature, so a manual reload
+		/// that was not preceded by a poll does not produce a duplicate report
+		/// on the next poll, and a failed reload is not retried on every poll.
+		/// A change made after the attempt is still reported.
+		///
+		/// The signature
+		/// -------------
+		/// `(captured absolute path, file size, last-write time)`. The path is
+		/// fixed at load, so only the size and time are re-read. A missing or
+		/// unreadable file is a change; the subsequent reloadModule() explains
+		/// why it failed. Blind spot: an edit that preserves both the size and
+		/// the timestamp within the filesystem's granularity is not detected.
+		/// Content is never read or hashed, so a poll costs only file-metadata
+		/// queries per watched module.
+		///
+		/// Applying a change
+		/// -----------------
+		/// Nothing is applied here. The host calls reloadModule() at its own
+		/// quiescent point and reads ReloadReport::duration to decide whether
+		/// the cost fits its frame budget.
+		///
+		/// \returns The changed module names in byte-wise ascending order.
+		/// NotInitialized while the runtime is stopped, or WrongThread when
+		/// called from a thread other than the one that called initialize().
+		[[nodiscard]] Result<std::vector<std::string>> pollModuleChanges();
 
 		// -- Introspection ---------------------------------------------------
 

@@ -56,6 +56,21 @@ as part of this scripting library. 1.0.0 is the first release of this runtime.
   accumulate module objects.
   Host bindings are refused with `InvalidArgument`, and the owning thread is the
   only thread allowed to reload or unload.
+- `mais::ScriptRuntime::pollModuleChanges()`: edge-triggered detection of
+  edited, loaded, source-backed modules, so a host can decide when to call
+  `reloadModule()` instead of restarting the session. Each module is reported
+  once per observed change and its recorded signature advances as it is
+  reported, so a deferred or failed apply is not retried on every poll; a
+  reload attempt refreshes the signature too, while a later edit is still
+  reported. The signature is `(captured absolute path, file size, last-write
+  time)` and a missing or unreadable file is a change; an edit that preserves
+  both the size and the timestamp within the filesystem's granularity is the
+  documented blind spot. Only modules loaded through `loadModule()` are
+  watched — the search paths are not scanned — nothing is reloaded
+  automatically, and the changed names come back sorted. A poll reads only
+  file metadata and never the file content, touches no Python, is refused with
+  `WrongThread` from a thread other than the owner, and returns
+  `NotInitialized` while stopped.
 - `mais::ReloadOptions`: opt-in state migration for `reloadModule()`, carrying
   an opaque text payload between a host-named export hook on the previous
   generation and an import hook on the new one. Both names or neither; the
@@ -185,3 +200,13 @@ as part of this scripting library. 1.0.0 is the first release of this runtime.
   components belong to a consumer, not to maïs.
 - The Vulkan/NDK/Java prerequisites and the Vulkan SDK setup step in CI. The
   build needs only CMake, a C++20 compiler, and Python development files.
+
+### Fixed
+
+- `loadModule()` drops the cached directory listings of the path entry finders
+  before importing, so a script written after the runtime last scanned a search
+  path is found even when the filesystem does not report a changed directory
+  timestamp. This is the failure CI saw on Windows with Python 3.9 and 3.10,
+  where a module created between two imports raised `ModuleNotFoundError`; the
+  import now resolves against the filesystem as it is, exactly as the body
+  `reloadModule()` executes already did.

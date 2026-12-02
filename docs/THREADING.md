@@ -32,6 +32,11 @@ Concretely:
   `unloadModule()`, `addSearchPath()` while the runtime is running,
   `hasFunction()`, `listFunctions()`, and every `call()` or `callOptional()`
   overload, typed, policy-bearing, or neither.
+- `pollModuleChanges()` touches no Python and only compares the recorded source
+  signatures with the filesystem. While the runtime is running it must still be
+  called from the owning thread, because it advances those signatures; from
+  another thread it returns `WrongThread`, and while stopped it returns
+  `NotInitialized`.
 - Host bindings are written for that thread, and a hook runs there. A script
   that hands a bound function to its own `threading.Thread` moves that call off
   the owning thread; a binding that then tries to re-enter `ScriptRuntime` is
@@ -76,6 +81,7 @@ Concretely:
 | `loadModule()` | imports the module | `WrongThread`, nothing is imported |
 | `reloadModule()` | re-executes the module as a new generation | `WrongThread`, the previous generation stays current and unchanged |
 | `unloadModule()` | releases the module | `WrongThread`, the module stays loaded |
+| `pollModuleChanges()` | compares the recorded source signatures with the filesystem, no Python | `WrongThread`, no signature advances and nothing is reported |
 | `addSearchPath()` while running | inserts the path after the paths already configured, so the search order stays the insertion order | `WrongThread`, the path is not recorded |
 | `addSearchPath()` while stopped | records the path, no Python involved | unsynchronized; the host must not race it with the owner's setup |
 | `shutdown()` | finalizes Python | `WrongThread`, the runtime keeps running |
@@ -182,10 +188,11 @@ undecided and unimplemented; if it is ever added it needs its own record.
 Tested in [`tests/sources/test_thread_affinity.cpp`](../tests/sources/test_thread_affinity.cpp):
 
 - `call()`, `loadModule()`, `reloadModule()`, `unloadModule()`,
-  `addSearchPath()`, and `shutdown()` from a second thread all return
-  `WrongThread`, and none of them changes the runtime: no hook ran, the module
-  set and generation are unchanged, the path list is unchanged, the interpreter
-  is still running.
+  `pollModuleChanges()`, `addSearchPath()`, and `shutdown()` from a second
+  thread all return `WrongThread`, and none of them changes the runtime: no hook
+  ran, the module set and generation are unchanged, the recorded change
+  signatures are unchanged, the path list is unchanged, and the interpreter is
+  still running.
 - `hasFunction()`, `listFunctions()`, `call<T>()`, and `callOptional<T>()` are
   refused the same way. An absent optional hook is *not* reported as success
   from a foreign thread, so the refusal cannot be mistaken for "no hook".
