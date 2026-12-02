@@ -1599,7 +1599,10 @@ TEST(ModuleChangePollTest, PollsManyModulesWithinAGenerousCeiling)
 		const std::string name = "poll_many_" + std::to_string(index);
 
 		directory.write(name + ".py", sourceWithValue("1"));
-		ASSERT_TRUE(runtime.loadModule(name).isOk());
+
+		const mais::Error loaded = runtime.loadModule(name);
+
+		ASSERT_TRUE(loaded.isOk()) << loaded.toString();
 		modules.push_back(name);
 	}
 
@@ -1617,6 +1620,56 @@ TEST(ModuleChangePollTest, PollsManyModulesWithinAGenerousCeiling)
 			  << " total=" << milliseconds(duration) << " ms\n";
 
 	EXPECT_LT(duration, generousCeiling);
+
+	ASSERT_TRUE(runtime.shutdown().isOk());
+}
+
+/// A script written after its directory was scanned is still importable.
+///
+/// The path entry finders cache a directory listing and refresh it only when
+/// the directory's timestamp changes. A host that writes a script into a
+/// search path it already imported from therefore depends on the filesystem
+/// reporting a new timestamp; when it does not, `import` raises even though
+/// the file exists. `loadModule()` must resolve against the filesystem as it
+/// is, not against a cached listing.
+TEST(ModuleChangePollTest, LoadsAFileCreatedAfterTheDirectoryWasScanned)
+{
+	TempScriptDirectory directory;
+	mais::ScriptRuntime runtime;
+	const std::string searchPath = directory.path().string();
+
+	directory.write("poll_scan_first.py", sourceWithValue("1"));
+
+	ASSERT_TRUE(runtime.addSearchPath(searchPath).isOk());
+	ASSERT_TRUE(runtime.initialize().isOk());
+	ASSERT_TRUE(runtime.loadModule("poll_scan_first").isOk());
+
+	directory.write("poll_scan_second.py", sourceWithValue("2"));
+
+	// Make the cached listing look current, which is what a directory whose
+	// timestamp did not move reports after the file is created.
+	{
+		py::gil_scoped_acquire gil;
+		py::dict cache = py::module_::import("sys").attr("path_importer_cache");
+		py::object finder = cache[py::str(searchPath)];
+
+		if (finder.is_none()
+			|| py::getattr(finder, "_path_mtime", py::none()).is_none()) {
+			GTEST_SKIP() << "the interpreter does not cache directory listings";
+		}
+
+		py::object current =
+			py::module_::import("os").attr("stat")(py::str(searchPath));
+		py::setattr(finder, "_path_mtime", current.attr("st_mtime"));
+	}
+
+	const mais::Error loaded = runtime.loadModule("poll_scan_second");
+
+	ASSERT_TRUE(loaded.isOk())
+		<< "loadModule() relied on a cached directory listing: "
+		<< loaded.toString();
+	EXPECT_TRUE(runtime.isModuleLoaded("poll_scan_second"));
+	EXPECT_EQ(runtime.moduleGeneration("poll_scan_second").value(), 1U);
 
 	ASSERT_TRUE(runtime.shutdown().isOk());
 }

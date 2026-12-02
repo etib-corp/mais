@@ -188,7 +188,10 @@ Not re-executed: imported dependency modules, host bindings, the runtime's own
 already loaded, records its source path and initial signature, and records
 generation `1`. Calling it again on a loaded module returns the same module,
 does not re-execute code, and does not reset the generation; re-execution is
-`reloadModule()`.
+`reloadModule()`. Like a reload, it drops the cached directory listings of the
+path entry finders before importing, so a script the host wrote after the
+runtime last scanned a search path is found even when the filesystem does not
+report a changed directory timestamp.
 
 `__mais_generation__` is an integer the runtime owns on every script module. It
 is set after the module body succeeds: a first load sets `1`, each successful

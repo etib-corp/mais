@@ -1347,6 +1347,12 @@ namespace mais
 
 		py::gil_scoped_acquire gil;
 		try {
+			// A host may write a script after the runtime last scanned the
+			// search path, and the path entry finders cache their directory
+			// listings until the directory's timestamp changes. Drop them so
+			// this import resolves against the filesystem as it is now, for
+			// the same reason reloadModule() does it for the body it executes.
+			_impl->invalidateImportCaches();
 			py::module_ module = py::module_::import(moduleName.c_str());
 			Impl::LoadedModule loaded;
 

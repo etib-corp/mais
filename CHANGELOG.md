@@ -200,3 +200,13 @@ as part of this scripting library. 1.0.0 is the first release of this runtime.
   components belong to a consumer, not to maïs.
 - The Vulkan/NDK/Java prerequisites and the Vulkan SDK setup step in CI. The
   build needs only CMake, a C++20 compiler, and Python development files.
+
+### Fixed
+
+- `loadModule()` drops the cached directory listings of the path entry finders
+  before importing, so a script written after the runtime last scanned a search
+  path is found even when the filesystem does not report a changed directory
+  timestamp. This is the failure CI saw on Windows with Python 3.9 and 3.10,
+  where a module created between two imports raised `ModuleNotFoundError`; the
+  import now resolves against the filesystem as it is, exactly as the body
+  `reloadModule()` executes already did.
